@@ -65,8 +65,20 @@ fn get_addr() -> crate::net::SocketAddr {
     let port = env::var("SCCACHE_SERVER_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_PORT);
+        .unwrap_or_else(builtin_port);
     crate::net::SocketAddr::with_port(port)
+}
+
+/// The port a build of sccache uses when `SCCACHE_SERVER_PORT` is unset:
+/// `SCCACHE_DEFAULT_PORT` at build time, else `DEFAULT_PORT`. A machine whose
+/// shared server must not be reached by other sccache binaries on the default
+/// port (a test suite stopping and starting "the" server) builds its own
+/// with another port, without an environment variable that would also reach
+/// every program its builds run.
+fn builtin_port() -> u16 {
+    option_env!("SCCACHE_DEFAULT_PORT")
+        .and_then(|port| port.parse().ok())
+        .unwrap_or(DEFAULT_PORT)
 }
 
 /// Check if ignoring all response errors
