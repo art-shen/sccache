@@ -185,7 +185,9 @@ impl Client {
         }
     }
 
-    fn retire(&self, pool: &Arc<Pool>) {
+    // `killed`: a sharer died by a signal, the one known way to lose tokens,
+    // so it is logged as a warning; the routine idle replacement is not.
+    fn retire(&self, pool: &Arc<Pool>, killed: bool) {
         if let Some(current) = &self.current {
             current.send_if_modified(|current| {
                 if !Arc::ptr_eq(current, pool) {
@@ -193,7 +195,11 @@ impl Client {
                 }
                 match Pool::new(self.limit) {
                     Ok(fresh) => {
-                        debug!("Replacing a jobserver token pool that a shared compiler may have drained");
+                        if killed {
+                            warn!("A compiler sharing the jobserver did not exit on its own; using a fresh token pool");
+                        } else {
+                            debug!("Replacing an idle jobserver token pool a shared compiler used");
+                        }
                         *current = Arc::new(fresh);
                         true
                     }
@@ -250,9 +256,9 @@ impl Drop for Acquired {
         // shared compiler used is replaced as soon as it holds no live token
         // (nothing legitimately outstanding then), and at once when a sharer
         // was killed.
-        if (self.shared && !self.exited_on_its_own) || (idle && pool.shared.load(Ordering::SeqCst))
-        {
-            self.client.retire(pool);
+        let killed = self.shared && !self.exited_on_its_own;
+        if killed || (idle && pool.shared.load(Ordering::SeqCst)) {
+            self.client.retire(pool, killed);
         }
     }
 }
@@ -290,6 +296,7 @@ mod test {
     // full count again. Wrong implementations this rejects: retiring only on
     // a signal (the second acquire below then waits forever), and never
     // marking the pool shared.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_idle_pool_a_sharer_drained_is_replaced() {
         let client = Client::new_num(2);
@@ -298,7 +305,7 @@ mod test {
         let pool = first.pool.clone().unwrap();
         // The child takes a token from the pipe and never gives it back.
         std::mem::forget(pool.inner.acquire().unwrap());
-        first.record_exit(Some(&exit_ok()));
+        first.record_exit(Some(&std::os::unix::process::ExitStatusExt::from_raw(0)));
         drop(first);
         let both = async {
             (
@@ -309,10 +316,6 @@ mod test {
         tokio::time::timeout(std::time::Duration::from_secs(10), both)
             .await
             .expect("a leaked token stalled the second compile");
-    }
-
-    fn exit_ok() -> std::process::ExitStatus {
-        std::process::Command::new("true").status().unwrap()
     }
 
     #[test]
