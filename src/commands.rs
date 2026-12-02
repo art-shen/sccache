@@ -110,19 +110,31 @@ fn run_server_process(
     started_by: StartedBy,
 ) -> Result<ServerStartup> {
     trace!("run_server_process");
-    let tempdir = tempfile::Builder::new().prefix("sccache").tempdir()?;
-    let socket_path = tempdir.path().join("sock");
     let runtime = new_client_runtime()?;
     let exe_path = env::current_exe()?;
     let workdir = exe_path.parent().expect("executable path has no parent?!");
 
-    // Spawn a blocking task to bind the Unix socket. Note that the socket
-    // must be bound before spawning `_child` below to avoid a race between
-    // the parent binding the socket and the child connecting to it.
-    let listener = {
+    // Bind the Unix socket before spawning `_child` below to avoid a race
+    // between the parent binding the socket and the child connecting to it.
+    // A compile's TMPDIR can be a long per-job directory, and a socket path is
+    // capped near 104 bytes on macOS and 108 on Linux, so a bind there that
+    // fails is retried under /tmp, which every Unix has and keeps short.
+    let bind = |tempdir: tempfile::TempDir| -> io::Result<_> {
+        let socket_path = tempdir.path().join("sock");
         let _guard = runtime.enter();
-        tokio::net::UnixListener::bind(&socket_path)?
+        let listener = tokio::net::UnixListener::bind(&socket_path)?;
+        Ok((tempdir, socket_path, listener))
     };
+    let (_tempdir, socket_path, listener) =
+        match bind(tempfile::Builder::new().prefix("sccache").tempdir()?) {
+            Ok(bound) => bound,
+            Err(first) => bind(
+                tempfile::Builder::new()
+                    .prefix("sccache")
+                    .tempdir_in("/tmp")?,
+            )
+            .map_err(|_: io::Error| first)?,
+        };
 
     let mut command = process::Command::new(&exe_path);
     command
