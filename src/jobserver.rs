@@ -1,6 +1,7 @@
 use std::io;
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -48,6 +49,11 @@ struct Pool {
     tx: mpsc::UnboundedSender<oneshot::Sender<io::Result<jobserver::Acquired>>>,
     helper: jobserver::HelperThread,
     inner: jobserver::Client,
+    // Tokens held through this pool right now, one per live `Acquired`.
+    holders: AtomicUsize,
+    // Whether a child has shared this pool's pipe; such a pool cannot be
+    // trusted to hold its full count (see `Drop for Acquired`).
+    shared: AtomicBool,
 }
 
 pub struct Acquired {
@@ -76,7 +82,13 @@ impl Pool {
                 });
             })
             .context("failed to spawn jobserver helper thread")?;
-        Ok(Pool { tx, helper, inner })
+        Ok(Pool {
+            tx,
+            helper,
+            inner,
+            holders: AtomicUsize::new(0),
+            shared: AtomicBool::new(false),
+        })
     }
 }
 
@@ -157,6 +169,7 @@ impl Client {
                     if !Arc::ptr_eq(&pool, &current.borrow()) {
                         continue;
                     }
+                    pool.holders.fetch_add(1, Ordering::SeqCst);
                     return Ok(Acquired {
                         _token: Some(acquired),
                         pool: Some(pool),
@@ -180,7 +193,7 @@ impl Client {
                 }
                 match Pool::new(self.limit) {
                     Ok(fresh) => {
-                        warn!("A compiler sharing the jobserver did not exit on its own; using a fresh token pool");
+                        debug!("Replacing a jobserver token pool that a shared compiler may have drained");
                         *current = Arc::new(fresh);
                         true
                     }
@@ -210,8 +223,9 @@ impl Acquired {
     }
 
     pub fn mark_shared(&mut self) {
-        if self.pool.is_some() {
+        if let Some(pool) = &self.pool {
             self.shared = true;
+            pool.shared.store(true, Ordering::SeqCst);
         }
     }
 
@@ -227,10 +241,16 @@ impl Acquired {
 
 impl Drop for Acquired {
     fn drop(&mut self) {
-        // A killed compiler may have taken tokens directly from the pipe.
-        if self.shared
-            && !self.exited_on_its_own
-            && let Some(pool) = &self.pool
+        let Some(pool) = &self.pool else { return };
+        let idle = pool.holders.fetch_sub(1, Ordering::SeqCst) == 1;
+        // A shared compiler takes tokens from the pipe itself. A killed one
+        // never returns them; servers have also stalled with every request
+        // waiting for a token and no kill found, so the leak route is not
+        // known. Nobody can tell which tokens are missing, so a pool that a
+        // shared compiler used is replaced as soon as it holds no live token
+        // (nothing legitimately outstanding then), and at once when a sharer
+        // was killed.
+        if (self.shared && !self.exited_on_its_own) || (idle && pool.shared.load(Ordering::SeqCst))
         {
             self.client.retire(pool);
         }
@@ -263,6 +283,36 @@ mod test {
         assert!(!names_fifo("-j8 --jobserver-fds=3,4 --jobserver-auth=3,4"));
         assert!(!names_fifo("-j8"));
         assert!(!names_fifo(""));
+    }
+
+    // A shared compiler that kept a token and exited normally must not leave
+    // the server short: once the pool is idle, the next compiles get the
+    // full count again. Wrong implementations this rejects: retiring only on
+    // a signal (the second acquire below then waits forever), and never
+    // marking the pool shared.
+    #[tokio::test]
+    async fn an_idle_pool_a_sharer_drained_is_replaced() {
+        let client = Client::new_num(2);
+        let mut first = client.acquire().await.unwrap();
+        first.mark_shared();
+        let pool = first.pool.clone().unwrap();
+        // The child takes a token from the pipe and never gives it back.
+        std::mem::forget(pool.inner.acquire().unwrap());
+        first.record_exit(Some(&exit_ok()));
+        drop(first);
+        let both = async {
+            (
+                client.acquire().await.unwrap(),
+                client.acquire().await.unwrap(),
+            )
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), both)
+            .await
+            .expect("a leaked token stalled the second compile");
+    }
+
+    fn exit_ok() -> std::process::ExitStatus {
+        std::process::Command::new("true").status().unwrap()
     }
 
     #[test]
